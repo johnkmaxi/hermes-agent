@@ -6,6 +6,7 @@ bind mounts.
 """
 
 import datetime
+import functools
 import hashlib
 import json
 import logging
@@ -644,6 +645,14 @@ def _abs_host_cwd(host_cwd: str) -> str:
     return os.path.abspath(expanded)
 
 
+def _hold_docker_operation(method):
+    @functools.wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._operation_lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class DockerEnvironment(BaseEnvironment):
     """Hardened Docker container execution (caps dropped, no-new-privileges, PID limits,
     size-limited tmpfs). The container is the security boundary — its filesystem stays
@@ -682,6 +691,8 @@ class DockerEnvironment(BaseEnvironment):
         if cwd == "~":
             cwd = "/root"
         super().__init__(cwd=cwd, timeout=timeout)
+        self._operation_lock = threading.RLock()
+        self._allow_stale_reattach = True
         self._persistent = persistent_filesystem
         self._persist_across_processes = persist_across_processes
         # Set by terminal_tool._create_environment for session-scoped containers
@@ -779,6 +790,7 @@ class DockerEnvironment(BaseEnvironment):
             self._container_id = self._docker_run(cwd)
         else:  # it never stopped, so no teardown stripped what it left
             strip_sandbox_privileges(self._docker_exe, self._container_id)
+        self._snapshot_container_id = self._container_id
         reclaim_sandbox_files(self._docker_exe, self._container_id, self._sandbox_mounts)
 
         # Init-time env forwarding args seed the snapshot.
@@ -1106,7 +1118,20 @@ class DockerEnvironment(BaseEnvironment):
         """Spawn bash inside the container. Init seeds the snapshot; profile-scoped passthrough
         values are re-injected on every command because one container can be shared by
         multiple routed profiles in a gateway process."""
-        assert self._container_id, "Container not started"
+        if not self._container_id:
+            if not self._allow_stale_reattach:
+                raise EnvironmentConnectionError("Docker environment intentionally closed")
+            match = self._find_reusable_container(
+                self._labels.get("hermes-task-id", ""),
+                self._labels.get("hermes-profile", ""),
+                self._labels.get(_EGRESS_LABEL_KEY, "off"))
+            if match is None or match[1] != "running":
+                raise EnvironmentConnectionError("No exact-scope running container for stale reference")
+            previous = getattr(self, "_snapshot_container_id", None)
+            self._container_id = match[0]
+            if previous != self._container_id:
+                self._snapshot_ready = False
+            self._snapshot_container_id = self._container_id
         cmd = [self._docker_exe, "exec"]
         if stdin_data is not None:
             cmd.append("-i")
@@ -1183,17 +1208,13 @@ class DockerEnvironment(BaseEnvironment):
         self._mark_recreated()
         return True
 
+    @_hold_docker_operation
     def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
         """Execute a command; if the container was removed out-of-band (idle reaper,
         docker prune, OOM, daemon restart) recreate it and retry once."""
-        result = super().execute(command, cwd, **kwargs)
-        if (
-            result.get("returncode", 0) != 0
-            and self._is_container_gone(result.get("output", ""))
-            and self._persist_across_processes
-            and self._recreate_container()):
-            result = super().execute(command, cwd, **kwargs)
-        return result
+        # An uncertain command, including a write or paid operation, must not be
+        # replayed merely because the transport reports container loss.
+        return super().execute(command, cwd, **kwargs)
 
     @staticmethod
     def _storage_opt_supported() -> bool:
@@ -1284,7 +1305,10 @@ class DockerEnvironment(BaseEnvironment):
             if d:
                 shutil.rmtree(d, ignore_errors=True)
 
+    @_hold_docker_operation
     def cleanup(self, *, force_remove: bool = False):
+        if force_remove or not self._persist_across_processes:
+            self._allow_stale_reattach = False
         """Tear down per persist mode. Persist mode (default) leaves the container RUNNING —
         stopping it on every exit would kill background processes and add a ``docker start``
         delay per session; reclamation is ``reap_orphan_containers()`` at next startup.
@@ -1337,7 +1361,9 @@ class DockerEnvironment(BaseEnvironment):
         if not self._persistent:
             self._remove_bind_dirs()
 
+    @_hold_docker_operation
     def stop_idle(self) -> None:
+        self._allow_stale_reattach = False
         """Idle reclaim of a per-workspace persistent container (#140665): ``docker stop``, never
         ``rm``. Its writable layer and ``/root`` sandbox stay, and the next use in that workspace
         re-attaches through :meth:`_attach_existing_container`, which ``docker start``s a stopped

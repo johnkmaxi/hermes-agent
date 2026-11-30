@@ -18,6 +18,8 @@ import json
 import logging
 import secrets
 import time
+import functools
+from contextlib import nullcontext
 import unicodedata
 from abc import ABC, abstractmethod
 from typing import Optional, Dict
@@ -202,6 +204,15 @@ def _refuse_introduced_json_constant(path: str, content: str,
         f"Refusing to write '{path}': candidate content uses {constant}, which is "
         "not valid JSON. The file was NOT created or modified. Use null or a "
         "string instead and retry."))
+
+
+def _hold_file_operation(method):
+    @functools.wraps(method)
+    def guarded(self, *args, **kwargs):
+        lock = getattr(self.env, "_operation_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            return method(self, *args, **kwargs)
+    return guarded
 
 
 class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
@@ -818,6 +829,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             file_size=file_size, truncated=truncated, hint=" ".join(hint_parts),
             truncated_lines=True if truncated_lines else None)
 
+    @_hold_file_operation
     def read_file(self, path: str, offset: int = 1, limit: int = 2000) -> ReadResult:
         """Read a file with pagination, binary detection, and line numbers.
 
@@ -1248,6 +1260,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return ReadResult(error=f"File not found: {path}", not_found=True,
                           similar_files=[fp for _, fp in scored[:5]])
 
+    @_hold_file_operation
     def read_file_raw(self, path: str) -> ReadResult:
         """Whole file as a plain string (no pagination/line numbers/clamping)."""
         path = self._expand_path(path)
@@ -1275,6 +1288,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return ReadResult(content=raw_content, file_size=file_size,
                           _content_sha256=hashlib.sha256(data).hexdigest())
 
+    @_hold_file_operation
     def read_file_bytes(self, path: str, max_bytes: Optional[int] = None) -> ReadResult:
         """Read binary-safe bytes (as base64) from any shell-backed environment."""
         path = self._expand_path(path)
@@ -1301,6 +1315,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return ReadResult(error=f"Backend returned invalid binary data for: {path}")
         return ReadResult(base64_content=compact, file_size=file_size, is_binary=True)
 
+    @_hold_file_operation
     def delete_file(self, path: str) -> WriteResult:
         """Delete a single file (directories rejected) via the backend's ``python -c``
         so one code path works on local/docker/ssh AND Windows shells (no ``rm``)."""
@@ -1341,6 +1356,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             return WriteResult(error=f"Failed to delete {path}: {(result.stdout or '').strip() or 'unknown error'}")
         return WriteResult()
 
+    @_hold_file_operation
     def move_file(self, src: str, dst: str) -> WriteResult:
         src = self._expand_path(src)
         dst = self._expand_path(dst)
@@ -1513,6 +1529,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             pass
         return None, None
 
+    @_hold_file_operation
     def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
         """Write content atomically, creating parent directories as needed.
 
@@ -1622,6 +1639,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 "The patch did not persist. Re-read the file and try again."))
         return None
 
+    @_hold_file_operation
     def patch_replace(self, path: str, old_string: str, new_string: str,
                       replace_all: bool = False) -> PatchResult:
         """Replace text in a file using fuzzy matching (``old_string`` must be
@@ -1666,6 +1684,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             lsp_diagnostics=write_result.lsp_diagnostics,
             _writes=[(path, hashlib.sha256(data).hexdigest(), write_result._content_sha256)])
 
+    @_hold_file_operation
     def patch_v4a(self, patch_content: str) -> PatchResult:
         """Apply a V4A format patch (``*** Begin Patch`` / ``*** Update File:`` /
         ``@@ hint @@`` hunks / ``*** End Patch``)."""
@@ -1677,6 +1696,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
 
     # --- SEARCH -------------------------------------------------------------
 
+    @_hold_file_operation
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
                output_mode: str = "content", context: int = 0,

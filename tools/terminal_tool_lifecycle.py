@@ -8,6 +8,7 @@ so ``tools.terminal_tool.<name>`` keeps resolving (and monkeypatching) as before
 """
 
 import glob
+from contextlib import nullcontext
 import logging
 import inspect
 import shutil
@@ -166,25 +167,32 @@ def _cleanup_inactive_envs(lifetime_seconds: int = 300):
     except ImportError:
         pass
 
-    # Phase 1: unregister stale entries atomically under the lock; phase 2:
-    # stop them outside it (see _unregister_env for why).
+    # Take the per-env lease BEFORE unregistering. An in-flight command or
+    # compound file operation must retain its registry entry and container handle.
     with _env_lock:
-        stale = [t for t, last in list(_last_activity.items()) if current_time - last > lifetime_seconds]
-        envs_to_stop = [(t, _active_environments.pop(t, None)) for t in stale]
-        for t in stale:
-            _last_activity.pop(t, None)
-        with _creation_locks_lock:
-            for t in stale:
-                _creation_locks.pop(t, None)
-    for task_id, env in envs_to_stop:
-        if env is not None:
+        candidates = [(t, _active_environments.get(t)) for t, last in list(_last_activity.items())
+                      if current_time - last > lifetime_seconds]
+    for task_id, env in candidates:
+        if env is None:
+            continue
+        lease = getattr(env, "_operation_lock", None)
+        if lease is not None and not lease.acquire(blocking=False):
+            continue
+        try:
+            with _env_lock:
+                if (_active_environments.get(task_id) is not env or
+                        current_time - _last_activity.get(task_id, current_time) <= lifetime_seconds):
+                    continue
+                _active_environments.pop(task_id, None)
+                _last_activity.pop(task_id, None)
             _clear_file_ops_cache(task_id)
             if _is_workspace_key(task_id) and callable(getattr(env, "stop_idle", None)):
-                # Persistent per-workspace container: stop it (state kept, restarted on next use)
-                # instead of leaving it running forever like the one profile container.
                 _teardown_env(env, task_id, stop_idle=True)
             else:
                 _teardown_env(env, task_id)
+        finally:
+            if lease is not None:
+                lease.release()
 
 
 def _is_workspace_key(key: str) -> bool:
