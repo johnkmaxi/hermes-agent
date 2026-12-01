@@ -234,7 +234,7 @@ class DockerLifecycleCcapTests(unittest.TestCase):
         registry.process_registry = types.SimpleNamespace(has_active_processes=lambda key: False)
         previous_registry = sys.modules.get('tools.process_registry')
         sys.modules['tools.process_registry'] = registry
-        ns = {'time': time, '_is_workspace_key': lambda key: False,
+        ns = {'time': time, 'threading': threading, '_is_workspace_key': lambda key: False,
               '_clear_file_ops_cache': lambda key: None,
               '_teardown_env': lambda *args, **kwargs: None}
         reaper = extract(L, '_cleanup_inactive_envs', ns)

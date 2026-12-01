@@ -103,7 +103,7 @@ def _cleanup_env(env: Any, *, force_remove: Optional[bool] = None) -> None:
         env.terminate()
 
 
-def _teardown_env(env: Any, task_id: str, *, force_remove: Optional[bool] = None, done_msg: str = "Cleaned up inactive environment for task: %s", stop_idle: bool = False) -> None:
+def _teardown_env(env: Any, task_id: str, *, force_remove: Optional[bool] = None, done_msg: str = "Cleaned up inactive environment for task: %s", stop_idle: bool = False) -> bool:
     """``_cleanup_env`` (or, with *stop_idle*, the backend's ``stop_idle``) plus outcome logging.
     A 404/"not found" error means the sandbox is already gone — logged at info."""
     try:
@@ -112,12 +112,15 @@ def _teardown_env(env: Any, task_id: str, *, force_remove: Optional[bool] = None
         else:
             _cleanup_env(env, force_remove=force_remove)
         logger.info(done_msg, task_id)
+        return True
     except Exception as e:
         error_str = str(e)
         if "404" in error_str or "not found" in error_str.lower():
             logger.info("Environment for task %s already cleaned up", task_id)
+            return True
         else:
             logger.warning("Error cleaning up environment for task %s: %s", task_id, e)
+            return False
 
 
 def _clear_file_ops_cache(task_id: str) -> None:
@@ -130,20 +133,39 @@ def _clear_file_ops_cache(task_id: str) -> None:
 
 
 def _unregister_env(task_id: str):
-    """Pop *task_id* from the env cache, activity map and creation locks; return
-    the env (or None). Callers run the (slow) teardown OUTSIDE the lock —
-    Modal/Docker teardown can block 10-15s and would stall every concurrent
-    terminal/file tool call."""
-    from tools.terminal_tool import (
-        _active_environments, _creation_locks, _creation_locks_lock, _env_lock,
-        _last_activity,
-    )
+    """Unregister an environment without replacing a lock held by a waiter.
+
+    Callers hold the per-key creation lock and operation lease. The weak lock
+    registry releases unused keys naturally, never while another caller owns a
+    reference to that lock.
+    """
+    from tools.terminal_tool import _active_environments, _env_lock, _last_activity
     with _env_lock:
         env = _active_environments.pop(task_id, None)
         _last_activity.pop(task_id, None)
-    with _creation_locks_lock:
-        _creation_locks.pop(task_id, None)
     return env
+
+
+def _retire_env_locked(task_id: str, env: Any, **kwargs) -> bool:
+    """Retire under the per-key lock and operation lease, not the global lock.
+
+    Retain a fail-closed registry entry if asynchronous cleanup is unfinished;
+    a subsequent cleanup may reconcile it, but must not repeat the teardown.
+    """
+    if getattr(env, "_lifecycle_retiring", False) is not True:
+        env._lifecycle_retiring = True
+        _clear_file_ops_cache(task_id)
+        if _teardown_env(env, task_id, **kwargs) is False:
+            env._lifecycle_cleanup_failed = True
+    if getattr(env, "_lifecycle_cleanup_failed", False) is True:
+        return False
+    wait = getattr(env, "wait_for_cleanup", None)
+    if callable(wait) and wait(timeout=75) is False:
+        logger.warning("Cleanup still pending for task %s; acquisition remains held", task_id)
+        return False
+    _unregister_env(task_id)
+    env._lifecycle_retiring = False
+    return True
 
 
 def _cleanup_inactive_envs(lifetime_seconds: int = 300):
@@ -175,24 +197,27 @@ def _cleanup_inactive_envs(lifetime_seconds: int = 300):
     for task_id, env in candidates:
         if env is None:
             continue
-        lease = getattr(env, "_operation_lock", None)
-        if lease is not None and not lease.acquire(blocking=False):
+        with _creation_locks_lock:
+            task_lock = _creation_locks.setdefault(task_id, threading.Lock())
+        if not task_lock.acquire(blocking=False):
             continue
+        lease = getattr(env, "_operation_lock", None)
+        leased = lease is None or lease.acquire(blocking=False)
         try:
+            if not leased:
+                continue
             with _env_lock:
                 if (_active_environments.get(task_id) is not env or
                         current_time - _last_activity.get(task_id, current_time) <= lifetime_seconds):
                     continue
-                _active_environments.pop(task_id, None)
-                _last_activity.pop(task_id, None)
-            _clear_file_ops_cache(task_id)
-            if _is_workspace_key(task_id) and callable(getattr(env, "stop_idle", None)):
-                _teardown_env(env, task_id, stop_idle=True)
-            else:
-                _teardown_env(env, task_id)
+            _retire_env_locked(
+                task_id, env,
+                stop_idle=_is_workspace_key(task_id) and callable(getattr(env, "stop_idle", None)),
+            )
         finally:
-            if lease is not None:
+            if lease is not None and leased:
                 lease.release()
+            task_lock.release()
 
 
 def _is_workspace_key(key: str) -> bool:
@@ -234,12 +259,6 @@ def ensure_task_env(task_id: Optional[str] = None):
 
     effective_task_id = _resolve_container_task_id(task_id)
 
-    existing = get_active_env(effective_task_id)
-    if existing is not None:
-        with _env_lock:
-            _last_activity[effective_task_id] = time.time()
-        return existing
-
     image = _select_image(env_type, resolve_task_overrides(task_id), config)
 
     _start_cleanup_thread()
@@ -250,6 +269,10 @@ def ensure_task_env(task_id: Optional[str] = None):
     with task_lock:
         existing = get_active_env(effective_task_id)
         if existing is not None:
+            if getattr(existing, "_lifecycle_retiring", False) is True:
+                return None
+            with _env_lock:
+                _last_activity[effective_task_id] = time.time()
             return existing
         try:
             new_env = _create_configured_env(
@@ -327,32 +350,32 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
     directly, so persist-mode idle envs are likewise no-op'd; only the orphan
     reaper at next startup reclaims them.
     """
-    env = _unregister_env(task_id)
-    _clear_file_ops_cache(task_id)
-    if env is None:
-        return
-    _teardown_env(
-        env, task_id, force_remove=force_remove,
-        done_msg="Manually cleaned up environment for task: %s",
+    from tools.terminal_tool import (
+        _active_environments, _creation_locks, _creation_locks_lock, _env_lock,
     )
+    with _creation_locks_lock:
+        task_lock = _creation_locks.setdefault(task_id, threading.Lock())
+    with task_lock:
+        with _env_lock:
+            env = _active_environments.get(task_id)
+        if env is None:
+            _clear_file_ops_cache(task_id)
+            return
+        lease = getattr(env, "_operation_lock", None)
+        with lease if lease is not None else nullcontext():
+            _retire_env_locked(
+                task_id, env, force_remove=force_remove,
+                done_msg="Manually cleaned up environment for task: %s",
+            )
 
 
 def _evict_environment_for_task(task_id: Optional[str]) -> None:
     """Drop any cached env for *task_id* (and its collapsed key) after an
     infrastructure failure, so later calls don't reuse a dead connection."""
-    from tools.terminal_tool import (
-        _active_environments, _env_lock, _last_activity, _resolve_container_task_id,
-    )
+    from tools.terminal_tool import _resolve_container_task_id
     keys = {_resolve_container_task_id(task_id)}
     if task_id:
         keys.add(task_id)
-    evicted = []
-    with _env_lock:
-        for key in keys:
-            env = _active_environments.pop(key, None)
-            _last_activity.pop(key, None)
-            if env is not None:
-                evicted.append(env)
-    for env in evicted:
+    for key in keys:
         with _quiet("cleanup of degraded environment failed"):
-            env.cleanup()
+            cleanup_vm(key)

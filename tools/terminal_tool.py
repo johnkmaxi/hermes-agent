@@ -24,6 +24,7 @@ import os
 import sys
 import time
 import threading
+import weakref
 import atexit
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List
@@ -168,7 +169,8 @@ Foreground (default) returns as soon as the command finishes. To wait a fixed ti
 _active_environments: dict[str, Any] = {}
 _last_activity: dict[str, float] = {}
 _env_lock = threading.Lock()
-_creation_locks: dict[str, threading.Lock] = {}  # Per-task locks for sandbox creation
+# Waiters/owners retain the lock; unused task keys must not accumulate forever.
+_creation_locks = weakref.WeakValueDictionary()
 _creation_locks_lock = threading.Lock()  # Protects _creation_locks dict itself
 _cleanup_thread = None
 _cleanup_running = False
@@ -1238,11 +1240,6 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
     _start_cleanup_thread()
     env_type, eff = plan.env_type, plan.effective_task_id
 
-    with _env_lock:
-        env: Any = _lookup_active_env(eff, task_id)
-    if env is not None:
-        return env
-
     with _creation_locks_lock:
         task_lock = _creation_locks.setdefault(eff, threading.Lock())
 
@@ -1250,6 +1247,8 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
         with _env_lock:
             env = _lookup_active_env(eff, task_id)
         if env is not None:
+            if getattr(env, "_lifecycle_retiring", False) is True:
+                raise _Rejected(_error_json("Environment cleanup pending; do not dispatch another operation."))
             return env
 
         if env_type == "singularity":
