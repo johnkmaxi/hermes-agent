@@ -326,22 +326,26 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
     raw_task_id = task_id or "default"
     task_id = _resolve_container_task_id(raw_task_id)
 
-    # Fast path: cached AND the environment is still alive (cleanup thread may have killed it).
-    with _file_ops_lock:
-        cached = _file_ops_cache.get(task_id)
-    if cached is not None:
+    with _creation_locks_lock:
+        task_lock = _creation_locks.setdefault(task_id, threading.Lock())
+
+    # Share the constructor/retirement lock even on cache hits, and publish the
+    # file handle before releasing it. Otherwise retirement can race cache
+    # publication or a cached handle can refer to a different environment.
+    with task_lock:
         with _env_lock:
-            if task_id in _active_environments:
+            terminal_env = _active_environments.get(task_id)
+        if getattr(terminal_env, "_lifecycle_retiring", False) is True:
+            raise RuntimeError("Environment cleanup pending; do not dispatch another operation.")
+        with _file_ops_lock:
+            cached = _file_ops_cache.get(task_id)
+        if cached is not None and terminal_env is not None and cached.env is terminal_env:
+            with _env_lock:
                 _last_activity[task_id] = time.time()
-                return cached
-            # Env was cleaned up: rescue its cwd into the session record FILL-ONLY
-            # (``cached.cwd`` is the SHARED env's cwd, not this session's own).
-            # Environment was cleaned up -- preserve the old cwd in the session record before invalidating
-            # the stale cache entry (fixes #26211: silent file-creation failures in long-running
-            # conversations). Usually a no-op: every completed command already recorded its cwd. Fill-only:
-            # ``cached.cwd`` is a snapshot of the SHARED env's cwd at cache-build time, so it is not
-            # attributable to this session (same class as the interrupted-command bug, #85658). Rescue a
-            # session that has no record, but never overwrite a record the session wrote for itself.
+            return cached
+        if cached is not None:
+            # Preserve the former fill-only CWD rescue, never overwriting a
+            # session's own working directory with a shared cache snapshot.
             old_cwd = getattr(cached, "cwd", None)
             if old_cwd:
                 try:
@@ -351,16 +355,6 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
                     pass
             with _file_ops_lock:
                 _file_ops_cache.pop(task_id, None)
-
-    with _creation_locks_lock:
-        task_lock = _creation_locks.setdefault(task_id, threading.Lock())
-
-    with task_lock:
-        # Double-check: another thread may have created it while we waited.
-        with _env_lock:
-            terminal_env = _active_environments.get(task_id)
-            if terminal_env is not None:
-                _last_activity[task_id] = time.time()
         if terminal_env is None:
             env_type, terminal_env = _create_terminal_env_for_file_ops(raw_task_id, task_id)
             with _env_lock:
@@ -368,11 +362,13 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
                 _last_activity[task_id] = time.time()
             _start_cleanup_thread()
             logger.info("%s environment ready for task %s", env_type, task_id[:8])
-
-    file_ops = ShellFileOperations(terminal_env)
-    with _file_ops_lock:
-        _file_ops_cache[task_id] = file_ops
-    return file_ops
+        else:
+            with _env_lock:
+                _last_activity[task_id] = time.time()
+        file_ops = ShellFileOperations(terminal_env)
+        with _file_ops_lock:
+            _file_ops_cache[task_id] = file_ops
+        return file_ops
 
 
 def clear_file_ops_cache(task_id: str | None = None):

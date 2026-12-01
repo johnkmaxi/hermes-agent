@@ -1181,15 +1181,11 @@ def test_reuse_starts_stopped_container_before_attaching(monkeypatch):
     assert not run_invocations, "should not docker run when reusing an exited container"
 
 
-def test_failed_docker_run_cleans_up_orphaned_container(monkeypatch):
-    """When ``docker run`` fails (e.g. exit 125), the partially-created
-    container must be removed by name.
+def test_failed_docker_run_preserves_unconfirmed_container(monkeypatch):
+    """Unconfirmed creation must never force-remove a container by name.
 
-    Docker can create the container object before failing to start it,
-    leaving a stale ``Created`` container. The exited-only orphan reaper
-    (``reap_orphan_containers``, ``status=exited``) never catches a
-    ``Created`` orphan, so without this cleanup it leaks permanently.
-    Regression for #7439. Salvage of #7440 (@Tranquil-Flow).
+    The daemon may continue after the client exits, or the generated name may
+    collide with a container this request did not create. Preserve evidence.
     """
     monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
     monkeypatch.setattr(docker_env, "_get_active_profile_name", lambda: "default")
@@ -1218,16 +1214,14 @@ def test_failed_docker_run_cleans_up_orphaned_container(monkeypatch):
     with pytest.raises(subprocess.CalledProcessError):
         _make_dummy_env()
 
-    assert len(cleanup_calls) == 1, "docker rm should be called once for the orphaned container"
-    rm_cmd = cleanup_calls[0]
-    assert rm_cmd[1] == "rm" and rm_cmd[2] == "-f"
-    assert rm_cmd[3].startswith("hermes-"), "should remove the container by its generated name"
+    assert cleanup_calls == [], "unconfirmed creation requires reconciliation, not cleanup by name"
 
 
-def test_docker_run_timeout_cleans_up_orphaned_container(monkeypatch):
-    """When ``docker run`` times out (e.g. slow image pull), the
-    partially-created container must be removed. Salvage of #7440
-    (@Tranquil-Flow); regression for #7439.
+def test_docker_run_timeout_preserves_unconfirmed_container(monkeypatch):
+    """Unconfirmed creation must never force-remove a container by name.
+
+    The daemon may continue after the client exits, or the generated name may
+    collide with a container this request did not create. Preserve evidence.
     """
     monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
     monkeypatch.setattr(docker_env, "_get_active_profile_name", lambda: "default")
@@ -1253,10 +1247,7 @@ def test_docker_run_timeout_cleans_up_orphaned_container(monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         _make_dummy_env()
 
-    assert len(cleanup_calls) == 1, "docker rm should be called once for the orphaned container"
-    rm_cmd = cleanup_calls[0]
-    assert rm_cmd[1] == "rm" and rm_cmd[2] == "-f"
-    assert rm_cmd[3].startswith("hermes-"), "should remove the container by its generated name"
+    assert cleanup_calls == [], "unconfirmed creation requires reconciliation, not cleanup by name"
 
 
 

@@ -6,6 +6,7 @@ bind mounts.
 """
 
 import datetime
+import functools
 import hashlib
 import json
 import logging
@@ -644,6 +645,23 @@ def _abs_host_cwd(host_cwd: str) -> str:
     return os.path.abspath(expanded)
 
 
+_OPERATION_LOCK_INIT = threading.Lock()
+
+
+def _hold_docker_operation(method):
+    @functools.wraps(method)
+    def guarded(self, *args, **kwargs):
+        # Partial construction and supported BaseEnvironment-only subclasses may
+        # reach cleanup/execute before Docker.__init__ initializes its lease.
+        if getattr(self, "_operation_lock", None) is None:
+            with _OPERATION_LOCK_INIT:
+                if getattr(self, "_operation_lock", None) is None:
+                    self._operation_lock = threading.RLock()
+        with self._operation_lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class DockerEnvironment(BaseEnvironment):
     """Hardened Docker container execution (caps dropped, no-new-privileges, PID limits,
     size-limited tmpfs). The container is the security boundary — its filesystem stays
@@ -682,6 +700,8 @@ class DockerEnvironment(BaseEnvironment):
         if cwd == "~":
             cwd = "/root"
         super().__init__(cwd=cwd, timeout=timeout)
+        self._operation_lock = threading.RLock()
+        self._allow_stale_reattach = True
         self._persistent = persistent_filesystem
         self._persist_across_processes = persist_across_processes
         # Set by terminal_tool._create_environment for session-scoped containers
@@ -779,6 +799,7 @@ class DockerEnvironment(BaseEnvironment):
             self._container_id = self._docker_run(cwd)
         else:  # it never stopped, so no teardown stripped what it left
             strip_sandbox_privileges(self._docker_exe, self._container_id)
+        self._snapshot_container_id = self._container_id
         reclaim_sandbox_files(self._docker_exe, self._container_id, self._sandbox_mounts)
 
         # Init-time env forwarding args seed the snapshot.
@@ -1040,9 +1061,11 @@ class DockerEnvironment(BaseEnvironment):
             "sleep", "infinity"]
 
     def _docker_run(self, cwd: str) -> str:
-        """Start a fresh container and return its id. A failed ``docker run`` (exit 125, timeout
-        mid-pull) can leave a "Created" orphan the exited-only reaper never catches, so it is
-        removed by name before re-raising."""
+        """Start once. Preserve failed/unknown creation for exact reconciliation.
+
+        A client timeout does not cancel daemon work, and a generated name is
+        not proof that an existing container belongs to this request.
+        """
         container_name = f"hermes-{uuid.uuid4().hex[:8]}"
         run_cmd = self._run_command(container_name, cwd)
         logger.debug("Starting container: %s", ' '.join(run_cmd))
@@ -1050,11 +1073,9 @@ class DockerEnvironment(BaseEnvironment):
             result = run_capture(
                 run_cmd, timeout=120, check=True,  # image pull may take a while
                 env=self._docker_client_env(self._run_env_values))
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-            logger.warning("docker run failed for %s, cleaning up orphaned container: %s", container_name, e)
-            subprocess.run(
-                [self._docker_exe, "rm", "-f", container_name],
-                capture_output=True, timeout=10, stdin=subprocess.DEVNULL, check=False)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            self._pending_container_name = container_name
+            logger.warning("Container creation unconfirmed for %s; preserve and reconcile before retry", container_name)
             raise
         container_id = result.stdout.strip()
         logger.info("Started container %s (%s)", container_name, container_id[:12])
@@ -1106,7 +1127,20 @@ class DockerEnvironment(BaseEnvironment):
         """Spawn bash inside the container. Init seeds the snapshot; profile-scoped passthrough
         values are re-injected on every command because one container can be shared by
         multiple routed profiles in a gateway process."""
-        assert self._container_id, "Container not started"
+        if not self._container_id:
+            if not self._allow_stale_reattach:
+                raise EnvironmentConnectionError("Docker environment intentionally closed")
+            match = self._find_reusable_container(
+                self._labels.get("hermes-task-id", ""),
+                self._labels.get("hermes-profile", ""),
+                self._labels.get(_EGRESS_LABEL_KEY, "off"))
+            if match is None or match[1] != "running":
+                raise EnvironmentConnectionError("No exact-scope running container for stale reference")
+            previous = getattr(self, "_snapshot_container_id", None)
+            self._container_id = match[0]
+            if previous != self._container_id:
+                self._snapshot_ready = False
+            self._snapshot_container_id = self._container_id
         cmd = [self._docker_exe, "exec"]
         if stdin_data is not None:
             cmd.append("-i")
@@ -1183,17 +1217,19 @@ class DockerEnvironment(BaseEnvironment):
         self._mark_recreated()
         return True
 
+    @_hold_docker_operation
     def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
-        """Execute a command; if the container was removed out-of-band (idle reaper,
-        docker prune, OOM, daemon restart) recreate it and retry once."""
-        result = super().execute(command, cwd, **kwargs)
-        if (
-            result.get("returncode", 0) != 0
-            and self._is_container_gone(result.get("output", ""))
-            and self._persist_across_processes
-            and self._recreate_container()):
-            result = super().execute(command, cwd, **kwargs)
-        return result
+        """Execute once; an exception after dispatch has an unknown outcome."""
+        try:
+            return super().execute(command, cwd, **kwargs)
+        except Exception:
+            # The outer terminal caller retries exceptions. Return a terminal
+            # result instead: neither a missing response nor an exception proves
+            # that a write/paid command did not take effect. Do not leak command
+            # arguments, credentials or provider text from the exception.
+            return {"returncode": 1,
+                    "output": "Docker command outcome unknown; do not replay. Reconcile the original operation before continuing.",
+                    "outcome_unknown": True}
 
     @staticmethod
     def _storage_opt_supported() -> bool:
@@ -1284,7 +1320,10 @@ class DockerEnvironment(BaseEnvironment):
             if d:
                 shutil.rmtree(d, ignore_errors=True)
 
+    @_hold_docker_operation
     def cleanup(self, *, force_remove: bool = False):
+        if force_remove or not getattr(self, "_persist_across_processes", False):
+            self._allow_stale_reattach = False
         """Tear down per persist mode. Persist mode (default) leaves the container RUNNING —
         stopping it on every exit would kill background processes and add a ``docker start``
         delay per session; reclamation is ``reap_orphan_containers()`` at next startup.
@@ -1337,7 +1376,9 @@ class DockerEnvironment(BaseEnvironment):
         if not self._persistent:
             self._remove_bind_dirs()
 
+    @_hold_docker_operation
     def stop_idle(self) -> None:
+        self._allow_stale_reattach = False
         """Idle reclaim of a per-workspace persistent container (#140665): ``docker stop``, never
         ``rm``. Its writable layer and ``/root`` sandbox stay, and the next use in that workspace
         re-attaches through :meth:`_attach_existing_container`, which ``docker start``s a stopped
